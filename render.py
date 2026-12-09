@@ -1,5 +1,5 @@
 """
-Streamlit real-time default camera brightness deviation dashboard.
+Streamlit real-time browser webcam brightness deviation dashboard (Cloud-Safe WebRTC).
 """
 
 from __future__ import annotations
@@ -7,29 +7,25 @@ from __future__ import annotations
 from datetime import datetime
 import html
 import inspect
+import threading
 
+import av
 import numpy as np
 import plotly.graph_objects as go
 import streamlit as st
+from streamlit_webrtc import WebRtcMode, webrtc_streamer
 
 from calculation import BLUR_KSIZE, DS, THRESH, FrameAnalysis, analyze_frame
-from capture import CameraSnapshot, MultiCamManager, parse_camera_source
-
-DEFAULT_CAM_NAME = "Default Camera"
-DEFAULT_CAM_SOURCE = parse_camera_source("0")
 
 _USE_WIDTH_STRETCH = inspect.signature(st.image).parameters["width"].default == "content"
 _STRETCH_KWARGS = {"width": "stretch"} if _USE_WIDTH_STRETCH else {"use_container_width": True}
 
 _CUSTOM_CSS = """
 <style>
-/* Tighten main container spacing so feeds stay above the fold */
 .block-container {
     padding-top: 1.4rem;
     padding-bottom: 1.5rem;
 }
-
-/* Hero header bar */
 .dashboard-hero {
     display: flex;
     flex-wrap: wrap;
@@ -70,8 +66,6 @@ _CUSTOM_CSS = """
     background: rgba(148, 163, 184, 0.14);
     border: 1px solid rgba(148, 163, 184, 0.25);
 }
-
-/* Camera card header and status badges */
 .cam-header {
     display: flex;
     align-items: center;
@@ -92,11 +86,6 @@ _CUSTOM_CSS = """
     font-weight: 700;
     margin: 0;
 }
-.cam-source {
-    font-size: 0.78rem;
-    opacity: 0.68;
-    font-family: monospace;
-}
 .status-pill {
     display: inline-flex;
     align-items: center;
@@ -113,16 +102,6 @@ _CUSTOM_CSS = """
     background: rgba(16, 185, 129, 0.14);
     border: 1px solid rgba(16, 185, 129, 0.35);
 }
-.status-stale {
-    color: #f59e0b;
-    background: rgba(245, 158, 11, 0.14);
-    border: 1px solid rgba(245, 158, 11, 0.35);
-}
-.status-offline {
-    color: #ef4444;
-    background: rgba(239, 68, 68, 0.14);
-    border: 1px solid rgba(239, 68, 68, 0.35);
-}
 .status-dot {
     width: 7px;
     height: 7px;
@@ -130,8 +109,6 @@ _CUSTOM_CSS = """
     background: currentColor;
     display: inline-block;
 }
-
-/* Polished bordered cards & images */
 div[data-testid="stVerticalBlockBorderWrapper"] {
     border-radius: 14px !important;
     border-color: rgba(148, 163, 184, 0.25) !important;
@@ -150,13 +127,23 @@ div[data-testid="stMetric"] {
 """
 
 
-@st.cache_resource
-def get_camera_manager() -> MultiCamManager:
-    """Return a singleton MultiCamManager cached across Streamlit reruns."""
-    return MultiCamManager()
+class FrameBuffer:
+    """Thread-safe container holding the latest BGR frame from WebRTC."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._frame: np.ndarray | None = None
+
+    def set_frame(self, frame_bgr: np.ndarray) -> None:
+        with self._lock:
+            self._frame = frame_bgr
+
+    def get_frame(self) -> np.ndarray | None:
+        with self._lock:
+            return None if self._frame is None else self._frame.copy()
 
 
-def build_surface_figure(analysis: FrameAnalysis, cam_name: str) -> go.Figure:
+def build_surface_figure(analysis: FrameAnalysis) -> go.Figure:
     """Build a WebGL-accelerated Plotly 3D brightness deviation surface."""
     assert analysis.z_ds is not None
     assert analysis.xs is not None
@@ -189,7 +176,7 @@ def build_surface_figure(analysis: FrameAnalysis, cam_name: str) -> go.Figure:
         height=380,
         paper_bgcolor="rgba(0,0,0,0)",
         plot_bgcolor="rgba(0,0,0,0)",
-        uirevision=f"{cam_name}_surface",
+        uirevision="browser_cam_surface",
         scene=dict(
             bgcolor="rgba(0,0,0,0)",
             xaxis=dict(
@@ -215,49 +202,25 @@ def build_surface_figure(analysis: FrameAnalysis, cam_name: str) -> go.Figure:
     return fig
 
 
-def _render_card_header(
-    cam_name: str,
-    status_label: str,
-    status_kind: str,
-    source_label: str | None = None,
+def render_analysis_card(
+    analysis: FrameAnalysis,
+    thresh: float,
+    include_3d: bool,
 ) -> None:
-    """Render a styled card title bar with a colored live/offline status pill."""
-    safe_name = html.escape(cam_name)
-    safe_status = html.escape(status_label)
-    source_html = (
-        f'<span class="cam-source">({html.escape(source_label)})</span>'
-        if source_label
-        else ""
-    )
+    """Render metrics, side-by-side Live Feed & Heatmap, and optional 3D surface."""
     st.markdown(
-        f"""
+        """
         <div class="cam-header">
             <div class="cam-title-wrap">
-                <span class="cam-title">{safe_name}</span>
-                {source_html}
+                <span class="cam-title">Browser Webcam</span>
             </div>
-            <span class="status-pill status-{status_kind}">
-                <span class="status-dot"></span>{safe_status}
+            <span class="status-pill status-live">
+                <span class="status-dot"></span>LIVE
             </span>
         </div>
         """,
         unsafe_allow_html=True,
     )
-
-
-def render_analysis_card(
-    cam_name: str,
-    status_label: str,
-    analysis: FrameAnalysis,
-    thresh: float,
-    include_3d: bool,
-    chart_key: str,
-    *,
-    status_kind: str = "live",
-    source_label: str | None = None,
-) -> None:
-    """Render metrics, side-by-side Live Feed & Heatmap, and optional 3D surface."""
-    _render_card_header(cam_name, status_label, status_kind, source_label)
 
     peak_dev = float(np.max(np.abs(analysis.diff)))
     h, w = analysis.diff.shape
@@ -274,7 +237,7 @@ def render_analysis_card(
             with img_col1:
                 st.image(
                     analysis.annotated_rgb,
-                    caption="Live Feed",
+                    caption="Annotated Feed",
                     channels="RGB",
                     **_STRETCH_KWARGS,
                 )
@@ -286,10 +249,10 @@ def render_analysis_card(
                     **_STRETCH_KWARGS,
                 )
         with right_pane:
-            fig = build_surface_figure(analysis, cam_name)
+            fig = build_surface_figure(analysis)
             st.plotly_chart(
                 fig,
-                key=chart_key,
+                key="surface_browser_cam",
                 config={"displaylogo": False, "responsive": True},
                 **_STRETCH_KWARGS,
             )
@@ -297,7 +260,7 @@ def render_analysis_card(
 
     img_col1, img_col2 = st.columns(2, gap="small")
     with img_col1:
-        st.image(analysis.annotated_rgb, caption="Live Feed", channels="RGB", **_STRETCH_KWARGS)
+        st.image(analysis.annotated_rgb, caption="Annotated Feed", channels="RGB", **_STRETCH_KWARGS)
     with img_col2:
         st.image(
             analysis.heatmap_rgb,
@@ -305,87 +268,6 @@ def render_analysis_card(
             channels="RGB",
             **_STRETCH_KWARGS,
         )
-
-
-def render_camera_slot(
-    snapshot: CameraSnapshot,
-    blur_ksize: int,
-    thresh: float,
-    ds: int,
-    include_3d: bool,
-) -> None:
-    """Render the default camera tile, handling offline or waiting states gracefully."""
-    with st.container(border=True):
-        if snapshot.frame is None:
-            _render_card_header(
-                snapshot.name,
-                "WAITING",
-                "offline",
-                source_label=f"Index {snapshot.source}",
-            )
-            st.info(snapshot.error or f"Waiting for frames from default camera (`{snapshot.source}`)...")
-            return
-
-        status = "LIVE" if snapshot.online else "STALE"
-        status_kind = "live" if snapshot.online else "stale"
-        if not snapshot.online and snapshot.error:
-            st.warning(snapshot.error)
-
-        analysis = analyze_frame(
-            snapshot.frame,
-            blur_ksize=(blur_ksize, blur_ksize),
-            thresh=thresh,
-            ds=ds,
-            include_3d=include_3d,
-        )
-        render_analysis_card(
-            cam_name=snapshot.name,
-            status_label=status,
-            analysis=analysis,
-            thresh=thresh,
-            include_3d=include_3d,
-            chart_key=f"surface_{snapshot.name}",
-            status_kind=status_kind,
-            source_label=f"Index {snapshot.source}",
-        )
-
-
-def render_live_dashboard(
-    manager: MultiCamManager,
-    blur_ksize: int,
-    thresh: float,
-    ds: int,
-    refresh_sec: float,
-    include_3d: bool,
-    *,
-    paused: bool = False,
-) -> None:
-    """Sync the default camera and refresh the live feed fragment on an interval."""
-    manager.sync({DEFAULT_CAM_NAME: DEFAULT_CAM_SOURCE})
-    run_every = None if paused else refresh_sec
-
-    @st.fragment(run_every=run_every)
-    def _live_camera_view() -> None:
-        snapshots = manager.get_all_snapshots()
-        snapshot = snapshots.get(DEFAULT_CAM_NAME)
-        if snapshot is None:
-            st.warning("Default camera stream is initializing...")
-            return
-
-        timestamp_str = datetime.now().strftime("%H:%M:%S")
-        state_text = "Paused" if paused else f"Live · {refresh_sec:.1f}s interval"
-        status_text = "Online" if snapshot.online else "Connecting"
-        st.caption(f"Camera: **{status_text}** · {state_text} · Updated at `{timestamp_str}`")
-
-        render_camera_slot(
-            snapshot=snapshot,
-            blur_ksize=blur_ksize,
-            thresh=thresh,
-            ds=ds,
-            include_3d=include_3d,
-        )
-
-    _live_camera_view()
 
 
 def _render_hero_header(
@@ -406,7 +288,7 @@ def _render_hero_header(
                 </p>
             </div>
             <div class="chip-row">
-                <span class="info-chip">Camera: Default (0)</span>
+                <span class="info-chip">Camera: Browser Default</span>
                 <span class="info-chip">Blur: {blur_ksize}×{blur_ksize}</span>
                 <span class="info-chip">Thresh: ±{thresh:g}</span>
                 <span class="info-chip">DS: {ds}</span>
@@ -419,7 +301,7 @@ def _render_hero_header(
 
 
 def main() -> None:
-    """Configure the Streamlit app, render sidebar controls, and mount the live view."""
+    """Configure the Streamlit app, render sidebar controls, and mount WebRTC."""
     st.set_page_config(
         page_title="Real-Time Brightness Deviation Monitor",
         page_icon="📷",
@@ -427,8 +309,6 @@ def main() -> None:
         initial_sidebar_state="expanded",
     )
     st.markdown(_CUSTOM_CSS, unsafe_allow_html=True)
-
-    manager = get_camera_manager()
 
     with st.sidebar:
         st.header("Processing Parameters")
@@ -462,7 +342,7 @@ def main() -> None:
             "Refresh Interval (s)",
             min_value=0.1,
             max_value=15.0,
-            value=0.3,
+            value=0.5,
             step=0.1,
         )
         include_3d = st.toggle(
@@ -471,7 +351,7 @@ def main() -> None:
             help="Turn off for higher FPS.",
         )
         paused = st.toggle(
-            "Pause Live Refresh",
+            "Pause Analysis Refresh",
             value=False,
             help="Freeze auto-refresh to inspect or rotate the 3D surface.",
         )
@@ -483,15 +363,52 @@ def main() -> None:
         include_3d=include_3d,
     )
 
-    render_live_dashboard(
-        manager=manager,
-        blur_ksize=blur_ksize,
-        thresh=thresh,
-        ds=ds,
-        refresh_sec=refresh_sec,
-        include_3d=include_3d,
-        paused=paused,
+    if "frame_buffer" not in st.session_state:
+        st.session_state["frame_buffer"] = FrameBuffer()
+    frame_buffer: FrameBuffer = st.session_state["frame_buffer"]
+
+    def video_frame_callback(frame: av.VideoFrame) -> av.VideoFrame:
+        img_bgr = frame.to_ndarray(format="bgr24")
+        frame_buffer.set_frame(img_bgr)
+        return frame
+
+    webrtc_ctx = webrtc_streamer(
+        key="default-browser-cam",
+        mode=WebRtcMode.SENDONLY,
+        video_frame_callback=video_frame_callback,
+        media_stream_constraints={"video": True, "audio": False},
+        rtc_configuration={"iceServers": [{"urls": ["stun:stun.l.google.com:19302"]}]},
+        async_processing=True,
     )
+
+    run_every = None if (paused or not webrtc_ctx.state.playing) else refresh_sec
+
+    @st.fragment(run_every=run_every)
+    def _live_analysis_view() -> None:
+        frame_bgr = frame_buffer.get_frame()
+        if frame_bgr is None:
+            st.info("Click **START** above and allow browser camera permissions to begin real-time analysis.")
+            return
+
+        timestamp_str = datetime.now().strftime("%H:%M:%S")
+        state_text = "Paused" if paused else f"Live · {refresh_sec:.1f}s interval"
+        st.caption(f"Camera: **Online** · {state_text} · Updated at `{timestamp_str}`")
+
+        analysis = analyze_frame(
+            frame_bgr,
+            blur_ksize=(blur_ksize, blur_ksize),
+            thresh=thresh,
+            ds=ds,
+            include_3d=include_3d,
+        )
+        with st.container(border=True):
+            render_analysis_card(
+                analysis=analysis,
+                thresh=thresh,
+                include_3d=include_3d,
+            )
+
+    _live_analysis_view()
 
 
 if __name__ == "__main__":
