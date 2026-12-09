@@ -1,9 +1,10 @@
 """
-Streamlit browser webcam brightness deviation monitor.
+Streamlit real-time default camera brightness deviation dashboard.
 """
 
 from __future__ import annotations
 
+from datetime import datetime
 import html
 import inspect
 
@@ -12,7 +13,10 @@ import plotly.graph_objects as go
 import streamlit as st
 
 from calculation import BLUR_KSIZE, DS, THRESH, FrameAnalysis, analyze_frame
-from capture import decode_uploaded_image
+from capture import CameraSnapshot, MultiCamManager, parse_camera_source
+
+DEFAULT_CAM_NAME = "Default Camera"
+DEFAULT_CAM_SOURCE = parse_camera_source("0")
 
 _USE_WIDTH_STRETCH = inspect.signature(st.image).parameters["width"].default == "content"
 _STRETCH_KWARGS = {"width": "stretch"} if _USE_WIDTH_STRETCH else {"use_container_width": True}
@@ -104,10 +108,20 @@ _CUSTOM_CSS = """
     letter-spacing: 0.04em;
     text-transform: uppercase;
 }
-.status-snapshot {
-    color: #3b82f6;
-    background: rgba(59, 130, 246, 0.14);
-    border: 1px solid rgba(59, 130, 246, 0.35);
+.status-live {
+    color: #10b981;
+    background: rgba(16, 185, 129, 0.14);
+    border: 1px solid rgba(16, 185, 129, 0.35);
+}
+.status-stale {
+    color: #f59e0b;
+    background: rgba(245, 158, 11, 0.14);
+    border: 1px solid rgba(245, 158, 11, 0.35);
+}
+.status-offline {
+    color: #ef4444;
+    background: rgba(239, 68, 68, 0.14);
+    border: 1px solid rgba(239, 68, 68, 0.35);
 }
 .status-dot {
     width: 7px;
@@ -134,6 +148,12 @@ div[data-testid="stMetric"] {
 }
 </style>
 """
+
+
+@st.cache_resource
+def get_camera_manager() -> MultiCamManager:
+    """Return a singleton MultiCamManager cached across Streamlit reruns."""
+    return MultiCamManager()
 
 
 def build_surface_figure(analysis: FrameAnalysis, cam_name: str) -> go.Figure:
@@ -201,7 +221,7 @@ def _render_card_header(
     status_kind: str,
     source_label: str | None = None,
 ) -> None:
-    """Render a styled card title bar with a colored status pill."""
+    """Render a styled card title bar with a colored live/offline status pill."""
     safe_name = html.escape(cam_name)
     safe_status = html.escape(status_label)
     source_html = (
@@ -233,9 +253,8 @@ def render_analysis_card(
     include_3d: bool,
     chart_key: str,
     *,
-    status_kind: str = "snapshot",
+    status_kind: str = "live",
     source_label: str | None = None,
-    widescreen_split: bool = True,
 ) -> None:
     """Render metrics, side-by-side Live Feed & Heatmap, and optional 3D surface."""
     _render_card_header(cam_name, status_label, status_kind, source_label)
@@ -248,14 +267,14 @@ def render_analysis_card(
     m_col2.metric(f"Outside ±{thresh:g}", f"{analysis.outside_pct:.1f}%")
     m_col3.metric("Peak |Δ|", f"{peak_dev:.1f}", delta=f"{w}×{h}", delta_color="off")
 
-    if widescreen_split and include_3d and analysis.z_ds is not None:
+    if include_3d and analysis.z_ds is not None:
         left_pane, right_pane = st.columns([1.25, 1.0], gap="medium")
         with left_pane:
             img_col1, img_col2 = st.columns(2, gap="small")
             with img_col1:
                 st.image(
                     analysis.annotated_rgb,
-                    caption="Captured Feed",
+                    caption="Live Feed",
                     channels="RGB",
                     **_STRETCH_KWARGS,
                 )
@@ -278,7 +297,7 @@ def render_analysis_card(
 
     img_col1, img_col2 = st.columns(2, gap="small")
     with img_col1:
-        st.image(analysis.annotated_rgb, caption="Captured Feed", channels="RGB", **_STRETCH_KWARGS)
+        st.image(analysis.annotated_rgb, caption="Live Feed", channels="RGB", **_STRETCH_KWARGS)
     with img_col2:
         st.image(
             analysis.heatmap_rgb,
@@ -287,60 +306,86 @@ def render_analysis_card(
             **_STRETCH_KWARGS,
         )
 
-    if include_3d and analysis.z_ds is not None:
-        fig = build_surface_figure(analysis, cam_name)
-        st.plotly_chart(
-            fig,
-            key=chart_key,
-            config={"displaylogo": False, "responsive": True},
-            **_STRETCH_KWARGS,
-        )
 
-
-def render_browser_webcam_mode(
+def render_camera_slot(
+    snapshot: CameraSnapshot,
     blur_ksize: int,
     thresh: float,
     ds: int,
     include_3d: bool,
 ) -> None:
-    """Render cloud-safe browser webcam capture and optional image upload analysis."""
-    in_col1, in_col2 = st.columns(2, gap="medium")
-    with in_col1:
-        cam_file = st.camera_input("Capture Browser Webcam Frame")
-    with in_col2:
-        uploaded_file = st.file_uploader(
-            "Or upload a test image",
-            type=["png", "jpg", "jpeg", "bmp", "webp"],
-        )
-
-    active_buffer = cam_file if cam_file is not None else uploaded_file
-    if active_buffer is None:
-        st.caption("Take a snapshot with your webcam or upload an image to inspect brightness deviation.")
-        return
-
-    frame_bgr = decode_uploaded_image(active_buffer)
-    if frame_bgr is None:
-        st.error("Could not decode the captured/uploaded image buffer.")
-        return
-
-    analysis = analyze_frame(
-        frame_bgr,
-        blur_ksize=(blur_ksize, blur_ksize),
-        thresh=thresh,
-        ds=ds,
-        include_3d=include_3d,
-    )
+    """Render the default camera tile, handling offline or waiting states gracefully."""
     with st.container(border=True):
+        if snapshot.frame is None:
+            _render_card_header(
+                snapshot.name,
+                "WAITING",
+                "offline",
+                source_label=f"Index {snapshot.source}",
+            )
+            st.info(snapshot.error or f"Waiting for frames from default camera (`{snapshot.source}`)...")
+            return
+
+        status = "LIVE" if snapshot.online else "STALE"
+        status_kind = "live" if snapshot.online else "stale"
+        if not snapshot.online and snapshot.error:
+            st.warning(snapshot.error)
+
+        analysis = analyze_frame(
+            snapshot.frame,
+            blur_ksize=(blur_ksize, blur_ksize),
+            thresh=thresh,
+            ds=ds,
+            include_3d=include_3d,
+        )
         render_analysis_card(
-            cam_name="Browser Webcam",
-            status_label="SNAPSHOT",
+            cam_name=snapshot.name,
+            status_label=status,
             analysis=analysis,
             thresh=thresh,
             include_3d=include_3d,
-            chart_key="surface_browser_webcam",
-            status_kind="snapshot",
-            widescreen_split=True,
+            chart_key=f"surface_{snapshot.name}",
+            status_kind=status_kind,
+            source_label=f"Index {snapshot.source}",
         )
+
+
+def render_live_dashboard(
+    manager: MultiCamManager,
+    blur_ksize: int,
+    thresh: float,
+    ds: int,
+    refresh_sec: float,
+    include_3d: bool,
+    *,
+    paused: bool = False,
+) -> None:
+    """Sync the default camera and refresh the live feed fragment on an interval."""
+    manager.sync({DEFAULT_CAM_NAME: DEFAULT_CAM_SOURCE})
+    run_every = None if paused else refresh_sec
+
+    @st.fragment(run_every=run_every)
+    def _live_camera_view() -> None:
+        snapshots = manager.get_all_snapshots()
+        snapshot = snapshots.get(DEFAULT_CAM_NAME)
+        if snapshot is None:
+            st.warning("Default camera stream is initializing...")
+            return
+
+        timestamp_str = datetime.now().strftime("%H:%M:%S")
+        state_text = "Paused" if paused else f"Live · {refresh_sec:.1f}s interval"
+        status_text = "Online" if snapshot.online else "Connecting"
+        st.caption(f"Camera: **{status_text}** · {state_text} · Updated at `{timestamp_str}`")
+
+        render_camera_slot(
+            snapshot=snapshot,
+            blur_ksize=blur_ksize,
+            thresh=thresh,
+            ds=ds,
+            include_3d=include_3d,
+        )
+
+    _live_camera_view()
 
 
 def _render_hero_header(
@@ -355,13 +400,13 @@ def _render_hero_header(
         f"""
         <div class="dashboard-hero">
             <div>
-                <h1 class="dashboard-hero-title">Browser Webcam Brightness Deviation Monitor</h1>
+                <h1 class="dashboard-hero-title">Real-Time Brightness Deviation Monitor</h1>
                 <p class="dashboard-hero-sub">
-                    Luminance uniformity, JET deviation heatmap, and WebGL 3D surface telemetry
+                    Live luminance uniformity, JET deviation heatmap, and WebGL 3D surface telemetry
                 </p>
             </div>
             <div class="chip-row">
-                <span class="info-chip">Source: Browser Webcam</span>
+                <span class="info-chip">Camera: Default (0)</span>
                 <span class="info-chip">Blur: {blur_ksize}×{blur_ksize}</span>
                 <span class="info-chip">Thresh: ±{thresh:g}</span>
                 <span class="info-chip">DS: {ds}</span>
@@ -374,14 +419,16 @@ def _render_hero_header(
 
 
 def main() -> None:
-    """Configure the Streamlit app, render sidebar controls, and mount the webcam view."""
+    """Configure the Streamlit app, render sidebar controls, and mount the live view."""
     st.set_page_config(
-        page_title="Brightness Deviation Monitor",
+        page_title="Real-Time Brightness Deviation Monitor",
         page_icon="📷",
         layout="wide",
         initial_sidebar_state="expanded",
     )
     st.markdown(_CUSTOM_CSS, unsafe_allow_html=True)
+
+    manager = get_camera_manager()
 
     with st.sidebar:
         st.header("Processing Parameters")
@@ -410,11 +457,23 @@ def main() -> None:
         )
 
         st.divider()
-        st.header("Visualization")
+        st.header("Performance & Refresh")
+        refresh_sec = st.slider(
+            "Refresh Interval (s)",
+            min_value=0.1,
+            max_value=15.0,
+            value=0.3,
+            step=0.1,
+        )
         include_3d = st.toggle(
             "Enable 3D Surface Rendering",
             value=True,
-            help="Turn off for faster rendering.",
+            help="Turn off for higher FPS.",
+        )
+        paused = st.toggle(
+            "Pause Live Refresh",
+            value=False,
+            help="Freeze auto-refresh to inspect or rotate the 3D surface.",
         )
 
     _render_hero_header(
@@ -424,11 +483,14 @@ def main() -> None:
         include_3d=include_3d,
     )
 
-    render_browser_webcam_mode(
+    render_live_dashboard(
+        manager=manager,
         blur_ksize=blur_ksize,
         thresh=thresh,
         ds=ds,
+        refresh_sec=refresh_sec,
         include_3d=include_3d,
+        paused=paused,
     )
 
 
